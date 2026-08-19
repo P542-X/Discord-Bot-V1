@@ -1,0 +1,33 @@
+[Unit]
+Description=Bot multifuncion de Discord
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# Cambia 'discordbot' por el usuario que ejecutara el bot
+User=discordbot
+Group=discordbot
+
+# Ruta donde estan los archivos del bot
+WorkingDirectory=/opt/discord-bot
+
+# Token y variables (ver guia). chmod 600 a este archivo.
+EnvironmentFile=/opt/discord-bot/.env
+
+# Python del entorno virtual
+ExecStart=/opt/discord-bot/venv/bin/python /opt/discord-bot/bot.py
+
+Restart=always
+RestartSec=5
+
+# Endurecimiento basico
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+# El bot necesita escribir config.json en su carpeta, asi que NO usamos ProtectHome aqui
+ReadWritePaths=/opt/discord-bot
+
+[Install]
+WantedBy=multi-user.target
