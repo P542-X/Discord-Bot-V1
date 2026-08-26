@@ -126,6 +126,27 @@ node build/main.js &
 
 ---
 
+## 🔧 Mantenimiento de la música
+
+El sistema de música puede romperse cuando YouTube actualiza su sistema antibot (cada pocas semanas/meses). Cuando eso ocurra, actualiza los componentes:
+
+```bash
+# Actualizar yt-dlp
+sudo /opt/discord-bot/venv/bin/pip install -U yt-dlp
+
+# Actualizar bgutil (servidor de PO Token)
+cd ~/bgutil-ytdlp-pot-provider/server
+git pull
+npm install
+npx tsc
+sudo systemctl restart bgutil-pot
+
+# Reiniciar el bot
+sudo systemctl restart discord-bot
+```
+
+---
+
 ## 📄 Licencia
 
 MIT © 2026 [P542-X](https://github.com/P542-X)
