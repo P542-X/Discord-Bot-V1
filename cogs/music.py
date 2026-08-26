@@ -1,108 +1,26 @@
 import asyncio
-import sqlite3
 from collections import deque
 
 import discord
+import yt_dlp
 from discord import app_commands
 from discord.ext import commands
 
+YTDL_OPTS = {
+    "format": "251/140/bestaudio", "noplaylist": True, "quiet": True,
+    "no_warnings": True, "default_search": "ytsearch",
+    "nocheckcertificate": True,
+    "proxy": "http://127.0.0.1:40001",
+    "extractor_args": {"youtube": {"player_client": ["mweb"]}},
+    "remote_components": "ejs:github",
+    "outtmpl": "/tmp/yt_%(id)s.%(ext)s",
+    "compat_opts": {"no-youtube-channel-redirect"},
+}
 FFMPEG_OPTS = {
     "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
     "options": "-vn",
 }
-
-FIREFOX_COOKIES_DB = "/home/paulo/snap/firefox/common/.mozilla/firefox//tmp/firefox_cookies.sqlite"
-
-
-def get_firefox_cookies():
-    conn = sqlite3.connect(FIREFOX_COOKIES_DB)
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT host, path, isSecure, expiry, name, value FROM moz_cookies "
-        "WHERE (host LIKE '%youtube%' OR host LIKE '%google%') AND expiry > 0"
-    )
-    cookies = []
-    for host, path, secure, expiry, name, value in cursor.fetchall():
-        exp = int(expiry)
-        if exp > 9999999999:
-            exp = exp // 1000000
-        cookies.append({
-            "name": name, "value": str(value),
-            "domain": host, "path": path,
-            "secure": bool(secure),
-            "sameSite": "Lax",
-            "expires": exp
-        })
-    conn.close()
-    return cookies
-
-
-async def extract_youtube_url(query: str):
-    from playwright.async_api import async_playwright
-
-    if not query.startswith("http"):
-        search_url = f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}"
-    else:
-        search_url = query
-
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            headless=True,
-            args=["--autoplay-policy=no-user-gesture-required", "--no-sandbox"]
-        )
-        context = await browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        )
-        try:
-            await context.add_cookies(get_firefox_cookies())
-        except Exception:
-            pass
-
-        page = await context.new_page()
-        audio_urls = []
-        title = query
-        webpage_url = search_url
-
-        async def intercept(request):
-            url = request.url
-            if "googlevideo.com/videoplayback" in url and "mime=audio" in url:
-                audio_urls.append(url)
-
-        page.on("request", intercept)
-
-        try:
-            if "results?search_query" in search_url:
-                await page.goto(search_url, timeout=20000)
-                await asyncio.sleep(2)
-                first = await page.query_selector("ytd-video-renderer a#video-title")
-                if first:
-                    title = await first.get_attribute("title") or query
-                    href = await first.get_attribute("href") or ""
-                    webpage_url = "https://www.youtube.com" + href
-                    await first.click()
-                else:
-                    await browser.close()
-                    return None
-            else:
-                await page.goto(search_url, timeout=20000)
-                title = await page.title()
-
-            await asyncio.sleep(4)
-            await page.keyboard.press("k")
-            await asyncio.sleep(8)
-
-        except Exception as e:
-            print(f"[Music] Playwright error: {e}")
-            await browser.close()
-            return None
-
-        await browser.close()
-
-        if audio_urls:
-            best = max(audio_urls, key=lambda u: len(u))
-            return {"url": best, "title": title, "webpage_url": webpage_url}
-        return None
-
+ytdl = yt_dlp.YoutubeDL(YTDL_OPTS)
 
 class MusicCog(commands.Cog):
     def __init__(self, bot):
@@ -114,6 +32,14 @@ class MusicCog(commands.Cog):
     def queue(self, gid):
         return self.queues.setdefault(gid, deque())
 
+    async def _extract(self, query):
+        def run():
+            return ytdl.extract_info(query, download=True)
+        data = await self.bot.loop.run_in_executor(None, run)
+        if data and "entries" in data:
+            data = data["entries"][0]
+        return data
+
     async def _play_next(self, guild, announce=True):
         vc = guild.voice_client
         if not vc:
@@ -124,23 +50,24 @@ class MusicCog(commands.Cog):
             return
         track = q.popleft()
         try:
-            data = await extract_youtube_url(track["webpage_url"])
-            if not data:
-                self.bot.loop.create_task(self._play_next(guild, announce))
-                return
-            stream_url = data["url"]
-        except Exception as e:
-            print(f"[Music] Error: {e}")
+            data = await self._extract(track["webpage_url"])
+            import glob
+            vid_id = data.get("id", "")
+            files = glob.glob(f"/tmp/yt_{vid_id}.*") if vid_id else []
+            stream_url = files[0] if files else data.get("url", "")
+        except Exception:
             self.bot.loop.create_task(self._play_next(guild, announce))
             return
         vol = self.volumes.get(guild.id, 0.5)
+        ffmpeg_opts = FFMPEG_OPTS if stream_url.startswith("http") else {"options": "-vn"}
         source = discord.PCMVolumeTransformer(
-            discord.FFmpegPCMAudio(stream_url, **FFMPEG_OPTS), volume=vol)
+            discord.FFmpegPCMAudio(stream_url, **ffmpeg_opts), volume=vol)
         self.now[guild.id] = track
-
         def after(err):
+            import os
+            try: os.remove(stream_url)
+            except Exception: pass
             asyncio.run_coroutine_threadsafe(self._play_next(guild), self.bot.loop)
-
         vc.play(source, after=after)
 
     @app_commands.command(name="play", description="Reproduce una canción de YouTube")
@@ -155,36 +82,20 @@ class MusicCog(commands.Cog):
             vc = await interaction.user.voice.channel.connect()
         elif interaction.user.voice.channel != vc.channel:
             await vc.move_to(interaction.user.voice.channel)
-
-        await interaction.followup.send(f"🔍 Buscando: **{busqueda}**... (puede tardar ~15s)")
         try:
-            data = await extract_youtube_url(busqueda)
+            data = await self._extract(busqueda)
         except Exception as e:
-            await interaction.edit_original_response(content=f"❌ Error: `{e}`")
+            await interaction.followup.send(f"No encontré nada: `{e}`")
             return
-
-        if not data:
-            await interaction.edit_original_response(content="❌ No encontré nada.")
-            return
-
-        track = {"title": data["title"], "webpage_url": data["webpage_url"],
+        track = {"title": data.get("title","?"), "webpage_url": data.get("webpage_url") or busqueda,
                  "requester": interaction.user.mention}
-
         if vc.is_playing() or vc.is_paused():
             self.queue(interaction.guild_id).append(track)
-            await interaction.edit_original_response(content=f"➕ Añadido: **{track['title']}**")
+            await interaction.followup.send(f"➕ Añadido: **{track['title']}**")
         else:
-            vol = self.volumes.get(interaction.guild_id, 0.5)
-            source = discord.PCMVolumeTransformer(
-                discord.FFmpegPCMAudio(data["url"], **FFMPEG_OPTS), volume=vol)
-            self.now[interaction.guild_id] = track
-
-            def after(err):
-                asyncio.run_coroutine_threadsafe(
-                    self._play_next(interaction.guild), self.bot.loop)
-
-            vc.play(source, after=after)
-            await interaction.edit_original_response(content=f"▶️ Reproduciendo: **{track['title']}**")
+            self.queue(interaction.guild_id).appendleft(track)
+            await self._play_next(interaction.guild, announce=False)
+            await interaction.followup.send(f"▶️ Reproduciendo: **{track['title']}**")
 
     @app_commands.command(name="skip", description="Salta la canción actual")
     async def skip(self, interaction: discord.Interaction):
@@ -238,7 +149,7 @@ class MusicCog(commands.Cog):
         q = list(self.queue(interaction.guild_id))
         now = self.now.get(interaction.guild_id)
         desc = f"**Ahora:** {now['title']}\n\n" if now else ""
-        desc += "\n".join(f"`{i+1}.` {t['title']}" for i, t in enumerate(q[:10])) if q else "*Cola vacía*"
+        desc += "\n".join(f"`{i+1}.` {t['title']}" for i,t in enumerate(q[:10])) if q else "*Cola vacía*"
         embed = discord.Embed(title="🎵 Cola", description=desc, color=0x1DB954)
         await interaction.response.send_message(embed=embed)
 
@@ -264,7 +175,6 @@ class MusicCog(commands.Cog):
         if vc.source:
             vc.source.volume = self.volumes[interaction.guild_id]
         await interaction.response.send_message(f"🔊 Volumen: {vol}%")
-
 
 async def setup(bot):
     await bot.add_cog(MusicCog(bot))
